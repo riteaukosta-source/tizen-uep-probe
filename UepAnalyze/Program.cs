@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -12,15 +11,11 @@ internal static class UepAnalyze
     private const int ProtRead = 1;
     private const int MapShared = 1;
     private const int SysMmap2Arm = 192;
-    private const uint PrologueMoveIpSp = 0xE1A0C00D;
-    private const long StatusVirt = 0xC097371C;
-    private const long StatusPhys = 0x2097371C;
-    private const long SitePhys = 0x202A76B0;
+    private const long ScanLow = 0xC0973700;
+    private const long ScanHigh = 0xC09737FF;
 
-    private static long _rodataVirtStart;
-    private static long _rodataVirtEnd;
-    private static byte[] _rodataBlob;
     private static long _rodataBlobBase;
+    private static byte[] _rodataBlob;
 
     private static int Main(string[] args)
     {
@@ -28,9 +23,6 @@ internal static class UepAnalyze
         {
             Range code = ReadIoMemRange("Kernel code");
             Range rodata = ReadIoMemRange("Kernel rodata");
-            Range data = ReadIoMemRange("Kernel data");
-            _rodataVirtStart = rodata.Start + PhysToVirt;
-            _rodataVirtEnd = rodata.End + PhysToVirt;
             int device = Open("/dev/sdp_hwmem", 0);
             if (device < 0) device = Open("/dev/sdp_hwmem", 2);
             if (device < 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "open /dev/sdp_hwmem");
@@ -39,46 +31,54 @@ internal static class UepAnalyze
                 byte[] blob = MapPhysicalRange(device, code, out long blobBase);
                 _rodataBlob = MapPhysicalRange(device, rodata, out _rodataBlobBase);
 
+                Console.WriteLine("---- rodata strings containing UEP");
+                ScanStringsFor("UEP");
+
+                Console.WriteLine("---- xrefs near 0x{0:x8}-0x{1:x8}", ScanLow, ScanHigh);
                 var sites = new List<long>();
-                foreach (long s in FindMovwMovtPairs(blob, blobBase, StatusVirt))
+                for (int i = 0; i + 8 <= blob.Length; i += 4)
                 {
-                    Console.WriteLine("XREF phys=0x{0:x8} kind=movwmovt", s);
-                    sites.Add(s);
+                    uint w = BitConverter.ToUInt32(blob, i);
+                    if ((w >> 28) != 0xE || ((w >> 20) & 0x3F) != 0x30) continue;
+                    ushort low = (ushort)((w & 0xFFF) | ((w >> 4) & 0xF000));
+                    uint rd = (w >> 12) & 0xF;
+                    for (int j = i + 4; j < i + 48 && j + 4 <= blob.Length; j += 4)
+                    {
+                        uint m = BitConverter.ToUInt32(blob, j);
+                        if ((m >> 28) != 0xE || ((m >> 20) & 0x3F) != 0x34) continue;
+                        if (((m >> 12) & 0xF) != rd) continue;
+                        ushort high = (ushort)((m & 0xFFF) | ((m >> 4) & 0xF000));
+                        long target = ((long)high << 16) | low;
+                        if (target >= ScanLow && target <= ScanHigh)
+                        {
+                            Console.WriteLine("NEARXREF phys=0x{0:x8} -> virt=0x{1:x8} kind=movwmovt", blobBase + i, target);
+                            sites.Add(blobBase + i);
+                        }
+                        break;
+                    }
                 }
                 for (int i = 0; i + 4 <= blob.Length; i += 4)
                 {
-                    if (BitConverter.ToUInt32(blob, i) == (uint)StatusVirt)
+                    uint w = BitConverter.ToUInt32(blob, i);
+                    if (w >= (uint)ScanLow && w <= (uint)ScanHigh)
                     {
-                        Console.WriteLine("XREF phys=0x{0:x8} kind=literal", blobBase + i);
+                        Console.WriteLine("NEARXREF phys=0x{0:x8} -> virt=0x{1:x8} kind=literal", blobBase + i, w);
                         sites.Add(blobBase + i);
                     }
                 }
-                Console.WriteLine("XREF_TOTAL {0}", sites.Count);
-
+                Console.WriteLine("NEARXREF_TOTAL {0}", sites.Count);
                 foreach (long s in sites)
                 {
                     Console.WriteLine("---- context around 0x{0:x8}", s);
                     DumpHex(blob, blobBase, s - 0x30, s + 0x30);
                 }
 
-                Console.WriteLine("---- neighbors of status word");
-                byte[] dataBlob = MapPhysicalRange(device, data, out long dataBase);
-                int statusIdx = (int)(StatusPhys - dataBase);
-                for (int off = -0x10; off <= 0x10; off += 4)
-                {
-                    int idx = statusIdx + off;
-                    if (idx >= 0 && idx + 4 <= dataBlob.Length)
-                        Console.WriteLine("DATA phys=0x{0:x8} value=0x{1:x8}", dataBase + idx, BitConverter.ToUInt32(dataBlob, idx));
-                }
+                Console.WriteLine("---- code 0x202a7500-0x202a7630");
+                DumpHex(blob, blobBase, 0x202a7500, 0x202a7630);
 
-                Console.WriteLine("---- function containing site 0x{0:x8}", SitePhys);
-                int siteIndex = (int)(SitePhys - blobBase);
-                int functionStart = siteIndex;
-                while (functionStart > 0 && BitConverter.ToUInt32(blob, functionStart) != PrologueMoveIpSp) functionStart -= 4;
-                Console.WriteLine("FUNC_START phys=0x{0:x8}", blobBase + functionStart);
-                int functionEnd = Math.Min(functionStart + 0x400, blob.Length);
-                ScanMovwMovtTargets(blob, blobBase, functionStart, functionEnd);
-                DumpHex(blob, blobBase, blobBase + functionStart, blobBase + functionEnd);
+                Console.WriteLine("---- strings");
+                long[] addrs = new long[] { 0xC0826364, 0xC0826280, 0xC0862A4C, 0xC07B1330, 0xC07B1344, 0xC07B1354, 0xC07B1360, 0xC07B1368, 0xC0826968, 0xC0826980, 0xC0826FC0, 0xC0826FDC, 0xC0826FF8, 0xC0827048, 0xC0827028, 0xC0827068, 0xC08270B0, 0xC08270E4, 0xC0827094, 0xC082715C, 0xC08246AF, 0xC0824691, 0xC0826454, 0xC0826948 };
+                foreach (long a in addrs) Console.WriteLine("STR virt=0x{0:x8} \"{1}\"", a, ReadAscii(_rodataBlob, _rodataBlobBase, a - PhysToVirt));
 
                 Console.WriteLine("read-only analysis: nothing was written");
             }
@@ -92,29 +92,24 @@ internal static class UepAnalyze
         }
     }
 
-    private static void ScanMovwMovtTargets(byte[] blob, long blobBase, int start, int end)
+    private static void ScanStringsFor(string needle)
     {
-        for (int i = start; i + 8 <= end; i += 4)
+        byte[] blob = _rodataBlob;
+        byte[] n = Encoding.ASCII.GetBytes(needle);
+        int lastStart = -1;
+        for (int i = 0; i <= blob.Length - n.Length; i++)
         {
-            uint w = BitConverter.ToUInt32(blob, i);
-            if ((w >> 28) != 0xE || ((w >> 20) & 0x3F) != 0x30) continue;
-            ushort low = (ushort)((w & 0xFFF) | ((w >> 4) & 0xF000));
-            uint rd = (w >> 12) & 0xF;
-            for (int j = i + 4; j < i + 48 && j + 4 <= end; j += 4)
-            {
-                uint m = BitConverter.ToUInt32(blob, j);
-                if ((m >> 28) != 0xE || ((m >> 20) & 0x3F) != 0x34) continue;
-                if (((m >> 12) & 0xF) != rd) continue;
-                ushort high = (ushort)((m & 0xFFF) | ((m >> 4) & 0xF000));
-                long target = ((long)high << 16) | low;
-                string note = "";
-                if (target >= _rodataVirtStart && target <= _rodataVirtEnd)
-                {
-                    note = " -> \"" + ReadAscii(_rodataBlob, _rodataBlobBase, target - PhysToVirt) + "\"";
-                }
-                Console.WriteLine("TARGET code=0x{0:x8} -> virt=0x{1:x8}{2}", blobBase + i, target, note);
-                break;
-            }
+            bool ok = true;
+            for (int k = 0; k < n.Length; k++) if (blob[i + k] != n[k]) { ok = false; break; }
+            if (!ok) continue;
+            int start = i;
+            while (start > 0 && blob[start - 1] != 0 && blob[start - 1] >= 0x20 && blob[start - 1] < 0x7F) start--;
+            if (start == lastStart) continue;
+            lastStart = start;
+            int end = i;
+            while (end < blob.Length && blob[end] != 0 && end - start < 300) end++;
+            string s = Encoding.ASCII.GetString(blob, start, end - start);
+            Console.WriteLine("STR virt=0x{0:x8} \"{1}\"", _rodataBlobBase + start + PhysToVirt, s);
         }
     }
 
@@ -123,7 +118,7 @@ internal static class UepAnalyze
         int idx = (int)(phys - blobBase);
         if (idx < 0 || idx >= blob.Length) return "";
         var sb = new StringBuilder();
-        for (int k = 0; k < 64 && idx + k < blob.Length; k++)
+        for (int k = 0; k < 96 && idx + k < blob.Length; k++)
         {
             byte b = blob[idx + k];
             if (b == 0) break;
@@ -151,30 +146,6 @@ internal static class UepAnalyze
             n++;
         }
         Console.WriteLine();
-    }
-
-    private static List<long> FindMovwMovtPairs(byte[] blob, long blobBase, long target)
-    {
-        var hits = new List<long>();
-        ushort lowHalf = (ushort)(target & 0xFFFF);
-        ushort highHalf = (ushort)((target >> 16) & 0xFFFF);
-        for (int offset = 0; offset + 8 <= blob.Length; offset += 4)
-        {
-            uint movw = BitConverter.ToUInt32(blob, offset);
-            if ((movw >> 28) != 0xE || ((movw >> 20) & 0x3F) != 0x30) continue;
-            ushort imm16 = (ushort)((movw & 0xFFF) | ((movw >> 4) & 0xF000));
-            if (imm16 != lowHalf) continue;
-            uint register = (movw >> 12) & 0xF;
-            for (int offset2 = offset; offset2 < offset + 40 && offset2 + 4 <= blob.Length; offset2 += 4)
-            {
-                uint movt = BitConverter.ToUInt32(blob, offset2);
-                if ((movt >> 28) != 0xE || ((movt >> 20) & 0x3F) != 0x34) continue;
-                if (((movt >> 12) & 0xF) != register) continue;
-                if ((ushort)((movt & 0xFFF) | ((movt >> 4) & 0xF000)) == highHalf) hits.Add(blobBase + offset);
-                break;
-            }
-        }
-        return hits.Distinct().ToList();
     }
 
     private static Range ReadIoMemRange(string label)
